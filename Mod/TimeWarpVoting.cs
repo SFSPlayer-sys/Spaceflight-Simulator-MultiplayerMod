@@ -248,8 +248,8 @@ namespace MultiplayerSFS.Mod
             (
                 holder.transform,
                 ModGUI.Builder.GetRandomID(),
-                300,
-                180,
+                360,
+                230,
                 0,
                 0,
                 true,
@@ -288,16 +288,16 @@ namespace MultiplayerSFS.Mod
             var buttonContainer = ModGUI.Builder.CreateContainer(voteWindow);
             buttonContainer.CreateLayoutGroup
             (
-                ModGUI.Type.Horizontal,
+                ModGUI.Type.Vertical,
                 TextAnchor.MiddleCenter,
-                spacing: 20f
+                spacing: 10f
             );
             
             ModGUI.Builder.CreateButton
             (
                 buttonContainer, 
-                100, 
-                40, 
+                260, 
+                42, 
                 0, 
                 0, 
                 () => Vote(true, voteId),
@@ -307,8 +307,8 @@ namespace MultiplayerSFS.Mod
             ModGUI.Builder.CreateButton
             (
                 buttonContainer, 
-                100, 
-                40, 
+                260, 
+                42, 
                 0, 
                 0, 
                 () => Vote(false, voteId),

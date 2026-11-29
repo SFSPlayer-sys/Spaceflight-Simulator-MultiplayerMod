@@ -332,28 +332,62 @@ namespace MultiplayerSFS.Server
 
 		public static void SendPacketToPlayer(NetConnection connection, Packet packet, NetDeliveryMethod method = NetDeliveryMethod.ReliableOrdered)
 		{
-			if (connection == null)
+			ConnectedPlayer player = FindPlayer(connection);
+			if (player == null)
 			{
-				Logger.Warning("Attempted to send packet to null connection.");
+				Logger.Warning("Attempted to send packet to an unknown connection.");
 				return;
 			}
-			ConnectedPlayer player = FindPlayer(connection);
-			if (player != null && BanManager.IsBannedQuick(player.username, connection.RemoteEndPoint))
-				return; 
+			if (BanManager.IsBannedQuick(player.username, connection.RemoteEndPoint))
+				return;
 			Plugin.TriggerPacketSent(connection, packet);
-			NetOutgoingMessage msg = server.CreateMessage();
-			msg.Write((byte) packet.Type);
-			msg.Write(packet);
-			server.SendMessage(msg, connection, method);
+			SendPacketToConnection(connection, player.ProtocolVersion, packet, method);
 		}
 
 		public static void SendPacketToAll(Packet packet, NetConnection except = null, NetDeliveryMethod method = NetDeliveryMethod.ReliableOrdered)
 		{
 			Plugin.TriggerPacketSent(null, packet);
+			foreach (KeyValuePair<IPEndPoint, ConnectedPlayer> kvp in connectedPlayers)
+			{
+				NetConnection connection = server.GetConnection(kvp.Key);
+				if (connection == null || connection == except) continue;
+				if (BanManager.IsBannedQuick(kvp.Value.username, kvp.Key)) continue;
+				SendPacketToConnection(connection, kvp.Value.ProtocolVersion, packet, method);
+			}
+		}
+
+		static void SendPacketToConnection(NetConnection connection, int protocolVersion, Packet packet,
+			NetDeliveryMethod requestedMethod)
+		{
+			if (connection == null) return;
+
+			// 协议4客户端不认识协议7新增包。
+			if (protocolVersion == Ver.LegacyProtocolVersion && (int) packet.Type >= (int) PacketType.ResyncRequest)
+				return;
+
+			NetDeliveryMethod method = requestedMethod;
+			int channel = 0;
+			if (protocolVersion >= Ver.ProtocolVersion && IsStatePacket(packet.Type))
+			{
+				method = NetDeliveryMethod.UnreliableSequenced;
+				channel = 1;
+			}
+
 			NetOutgoingMessage msg = server.CreateMessage();
 			msg.Write((byte) packet.Type);
-			msg.Write(packet);
-			server.SendToAll(msg, except, method, 0);
+			if (protocolVersion == Ver.LegacyProtocolVersion && packet is Packet_UpdateRocketPrimary primaryV4)
+				primaryV4.SerializeV4(msg);
+			else
+				msg.Write(packet);
+			server.SendMessage(msg, connection, method, channel);
+		}
+
+		static bool IsStatePacket(PacketType type)
+		{
+			return type == PacketType.UpdateRocketPrimary ||
+			       type == PacketType.UpdateRocketSecondary ||
+			       type == PacketType.UpdatePartHeat ||
+			       type == PacketType.StructureCheck;
 		}
 
 		/// <summary>
@@ -500,12 +534,16 @@ namespace MultiplayerSFS.Server
 				reason = versionReason;
 				goto ConnectionDenied;
 			}
-			if (request.ProtocolVersion != Ver.ProtocolVersion)
-				Logger.Warning($"Client protocol version mismatch (client {request.ProtocolVersion}, server {Ver.ProtocolVersion}).");
+			if (request.ProtocolVersion != Ver.ProtocolVersion && request.ProtocolVersion != Ver.LegacyProtocolVersion)
+			{
+				reason = $"Unsupported protocol version {request.ProtocolVersion}. Supported: {Ver.LegacyProtocolVersion}, {Ver.ProtocolVersion}";
+				goto ConnectionDenied;
+			}
 
-			Logger.Info($"Approved join request, sending world info...", true);
+			Logger.Info($"Approved join request (protocol {request.ProtocolVersion}), sending world info...", true);
 			
             ConnectedPlayer newPlayer = new ConnectedPlayer(request.Username);
+			newPlayer.ProtocolVersion = request.ProtocolVersion;
 			newPlayer.solarSystemName = request.SolarSystemName;
 			connectedPlayers.Add(connection.RemoteEndPoint, newPlayer);
 
@@ -858,6 +896,18 @@ namespace MultiplayerSFS.Server
 					return false;
 				
 				// * Planets Pack Packets
+				case PacketType.ResyncRequest:
+					OnPacket_ResyncRequest(msg);
+					return false;
+				case PacketType.UpdatePartHeat:
+					OnPacket_RelayStatePacket(msg, PacketType.UpdatePartHeat);
+					return false;
+				case PacketType.StructureCheck:
+					OnPacket_RelayStatePacket(msg, PacketType.StructureCheck);
+					return false;
+				case PacketType.WorldManifest:
+					Logger.Warning("Recieved WorldManifest packet intended for clients.");
+					return false;
 				case PacketType.PlanetsPackRequest:
 					OnPacket_PlanetsPackRequest(msg);
 					return false;
@@ -984,7 +1034,17 @@ namespace MultiplayerSFS.Server
 
 		public static void OnPacket_UpdateRocketPrimary(NetIncomingMessage msg)
 		{
-			Packet_UpdateRocketPrimary packet = msg.Read<Packet_UpdateRocketPrimary>();
+			Packet_UpdateRocketPrimary packet;
+			ConnectedPlayer sender = FindPlayer(msg.SenderConnection);
+			if (sender != null && sender.ProtocolVersion == Ver.LegacyProtocolVersion)
+			{
+				packet = new Packet_UpdateRocketPrimary();
+				packet.DeserializeV4(msg);
+			}
+			else
+			{
+				packet = msg.Read<Packet_UpdateRocketPrimary>();
+			}
 			if (world.rockets.TryGetValue(packet.RocketId, out RocketState state))
 			{
 				state.UpdateRocketPrimary(packet);
@@ -1282,7 +1342,46 @@ namespace MultiplayerSFS.Server
 			}
 		}
 	}
-	// * Planets Pack Sync
+		public static void OnPacket_ResyncRequest(NetIncomingMessage msg)
+		{
+			Packet_ResyncRequest packet = msg.Read<Packet_ResyncRequest>();
+			ConnectedPlayer requester = FindPlayer(msg.SenderConnection);
+			if (requester == null) return;
+
+			if (packet.RocketId >= 0 && world.rockets.TryGetValue(packet.RocketId, out RocketState state))
+			{
+				SendPacketToPlayer(msg.SenderConnection, new Packet_CreateRocket
+				{
+					GlobalId = packet.RocketId,
+					Rocket = state
+				});
+				return;
+			}
+
+			foreach (KeyValuePair<int, RocketState> kvp in world.rockets)
+			{
+				SendPacketToPlayer(msg.SenderConnection, new Packet_CreateRocket
+				{
+					GlobalId = kvp.Key,
+					Rocket = kvp.Value
+				});
+			}
+		}
+
+		public static void OnPacket_RelayStatePacket(NetIncomingMessage msg, PacketType type)
+		{
+			ConnectedPlayer sender = FindPlayer(msg.SenderConnection);
+			if (sender == null || sender.ProtocolVersion == Ver.LegacyProtocolVersion) return;
+
+			Packet packet;
+			if (type == PacketType.UpdatePartHeat)
+				packet = msg.Read<Packet_UpdatePartHeat>();
+			else
+				packet = msg.Read<Packet_StructureCheck>();
+			SendPacketToAll(packet, msg.SenderConnection);
+		}
+
+		// * Planets Pack Sync
 	public static void OnPacket_PlanetsPackRequest(NetIncomingMessage msg)
 	{
 		Packet_PlanetsPackRequest packet = msg.Read<Packet_PlanetsPackRequest>();
@@ -1332,6 +1431,7 @@ namespace MultiplayerSFS.Server
 		public int controlledRocket;
 		public HashSet<int> updateAuthority;
 		public bool ready;
+		public int ProtocolVersion = Ver.ProtocolVersion;
 
 		static readonly System.Random colorRandom = new System.Random();
 		public static Color GetRandomColor()

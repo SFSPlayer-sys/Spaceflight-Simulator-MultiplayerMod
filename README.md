@@ -2,6 +2,26 @@
 
 A (WIP) multiplayer mod for the game Spaceflight Simulator.
 
+### Supported SFS versions
+
+- SFS `1.5.10.2`
+- SFS `1.6.x`
+- SFS `1.7.x`
+
+The same `Multiplayer.dll` is intended to run on all three versions. Version-sensitive game APIs are accessed through reflection shims, and Harmony patches target stable public methods instead of compiler-generated names.
+
+The client and server now use protocol 7 by default. The server also accepts protocol 4 clients and converts `UpdateRocketPrimary` packets per connection; protocol 7-only packets are not sent to protocol 4 clients.
+
+Build against a specific game installation:
+
+```powershell
+dotnet build Mod\Multiplayer.csproj -c Release `
+  -p:GameManagedDir="C:\...\Spaceflight Simulator_Data\Managed" `
+  -p:UitoolsDir="C:\...\Mods\UITools"
+```
+
+See `PROTOCOL_COMPARISON.md` for the wire-protocol differences from BetterSFSMultiplayer 0.7.1.
+
 ### Server Setup & Game Guide
 
 #### Hosting a Server

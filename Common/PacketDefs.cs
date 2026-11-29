@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Lidgren.Network;
 using UnityEngine;
@@ -134,6 +135,10 @@ namespace MultiplayerSFS.ServerCommon
         PlanetsPackRequest,
         PlanetsPackData,
         ClientReady,
+        ResyncRequest,
+        UpdatePartHeat,
+        StructureCheck,
+        WorldManifest,
     }
 
     public abstract class Packet : INetData
@@ -445,6 +450,95 @@ namespace MultiplayerSFS.ServerCommon
 #endif
         }
     }
+    public class Packet_ResyncRequest : Packet
+    {
+        public int RocketId { get; set; } = -1;
+        public string Reason { get; set; } = "";
+
+        public override PacketType Type => PacketType.ResyncRequest;
+        public override void Serialize(NetOutgoingMessage msg)
+        {
+            msg.Write(RocketId);
+            msg.Write(Reason ?? "");
+        }
+        public override void Deserialize(NetIncomingMessage msg)
+        {
+            RocketId = msg.ReadInt32();
+            Reason = msg.ReadString();
+        }
+    }
+
+    public class Packet_WorldManifest : Packet
+    {
+        public List<int> RocketIds { get; set; } = new List<int>();
+
+        public override PacketType Type => PacketType.WorldManifest;
+        public override void Serialize(NetOutgoingMessage msg)
+        {
+            msg.Write((ushort) RocketIds.Count);
+            foreach (int id in RocketIds) msg.Write(id);
+        }
+        public override void Deserialize(NetIncomingMessage msg)
+        {
+            int count = msg.ReadUInt16();
+            RocketIds = new List<int>(count);
+            for (int i = 0; i < count; i++) RocketIds.Add(msg.ReadInt32());
+        }
+    }
+
+    public class Packet_StructureCheck : Packet
+    {
+        public int RocketId { get; set; } = -1;
+        public uint Hash { get; set; }
+
+        public override PacketType Type => PacketType.StructureCheck;
+        public override void Serialize(NetOutgoingMessage msg)
+        {
+            msg.Write(RocketId);
+            msg.Write(Hash);
+        }
+        public override void Deserialize(NetIncomingMessage msg)
+        {
+            RocketId = msg.ReadInt32();
+            Hash = msg.ReadUInt32();
+        }
+    }
+
+    public class Packet_UpdatePartHeat : Packet
+    {
+        public double WorldTime { get; set; } = double.NaN;
+        public int RocketId { get; set; } = -1;
+        public List<int> PartIds { get; set; } = new List<int>();
+        public List<float> Temperatures { get; set; } = new List<float>();
+
+        public override PacketType Type => PacketType.UpdatePartHeat;
+        public override void Serialize(NetOutgoingMessage msg)
+        {
+            msg.Write(WorldTime);
+            msg.Write(RocketId);
+            int count = Math.Min(PartIds.Count, Temperatures.Count);
+            msg.Write((ushort) count);
+            for (int i = 0; i < count; i++)
+            {
+                msg.Write(PartIds[i]);
+                msg.Write(Temperatures[i]);
+            }
+        }
+        public override void Deserialize(NetIncomingMessage msg)
+        {
+            WorldTime = msg.ReadDouble();
+            RocketId = msg.ReadInt32();
+            int count = msg.ReadUInt16();
+            PartIds = new List<int>(count);
+            Temperatures = new List<float>(count);
+            for (int i = 0; i < count; i++)
+            {
+                PartIds.Add(msg.ReadInt32());
+                Temperatures.Add(msg.ReadFloat());
+            }
+        }
+    }
+
     public class Packet_UpdateRocketPrimary : Packet
     {
         public double WorldTime { get; set; } = double.NaN;
@@ -453,8 +547,51 @@ namespace MultiplayerSFS.ServerCommon
         public float Rotation { get; set; }
         public float AngularVelocity { get; set; }
 
+        public bool HasPrevious { get; set; }
+        public double PreviousWorldTime { get; set; } = double.NaN;
+        public NetLocation PreviousLocation { get; set; }
+        public float PreviousRotation { get; set; }
+        public float PreviousAngularVelocity { get; set; }
+
         public override PacketType Type => PacketType.UpdateRocketPrimary;
         public override void Serialize(NetOutgoingMessage msg)
+        {
+            SerializeCore(msg);
+            msg.Write(HasPrevious);
+            if (HasPrevious)
+            {
+                msg.Write(PreviousWorldTime);
+                msg.Write(PreviousLocation);
+                msg.Write(PreviousRotation);
+                msg.Write(PreviousAngularVelocity);
+            }
+        }
+
+        public void SerializeV4(NetOutgoingMessage msg)
+        {
+            SerializeCore(msg);
+        }
+
+        public override void Deserialize(NetIncomingMessage msg)
+        {
+            DeserializeCore(msg);
+            HasPrevious = msg.ReadBoolean();
+            if (HasPrevious)
+            {
+                PreviousWorldTime = msg.ReadDouble();
+                PreviousLocation = msg.Read<NetLocation>();
+                PreviousRotation = msg.ReadFloat();
+                PreviousAngularVelocity = msg.ReadFloat();
+            }
+        }
+
+        public void DeserializeV4(NetIncomingMessage msg)
+        {
+            DeserializeCore(msg);
+            HasPrevious = false;
+        }
+
+        void SerializeCore(NetOutgoingMessage msg)
         {
             msg.Write(WorldTime);
             msg.Write(RocketId);
@@ -462,7 +599,8 @@ namespace MultiplayerSFS.ServerCommon
             msg.Write(Rotation);
             msg.Write(AngularVelocity);
         }
-        public override void Deserialize(NetIncomingMessage msg)
+
+        void DeserializeCore(NetIncomingMessage msg)
         {
             WorldTime = msg.ReadDouble();
             RocketId = msg.ReadInt32();

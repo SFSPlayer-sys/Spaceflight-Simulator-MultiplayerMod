@@ -48,6 +48,7 @@ namespace MultiplayerSFS.Mod
             };
             SceneHelper.OnWorldSceneUnloaded += (Action) delegate
             {
+                LocalManager.DestroyAllLocalRockets();
                 ServerUI.DestroyHolders();
                 HostPanel.DestroyUI();
                 if (ClientManager.multiplayerEnabled)
@@ -67,6 +68,7 @@ namespace MultiplayerSFS.Mod
             };
             SceneHelper.OnBuildSceneLoaded += (Action) delegate
             {
+                LocalManager.DestroyAllLocalRockets();
                 ServerUI.OnSceneChanged("build");
                 ChatWindow.CreateUI("build");
             };
@@ -76,6 +78,7 @@ namespace MultiplayerSFS.Mod
             };
             SceneHelper.OnHubSceneLoaded += (Action) delegate
             {
+                LocalManager.DestroyAllLocalRockets();
                 ServerUI.OnSceneChanged("hub");
                 ChatWindow.CreateUI("hub");
             };

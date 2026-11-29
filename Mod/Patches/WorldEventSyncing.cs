@@ -118,6 +118,7 @@ namespace MultiplayerSFS.Mod.Patches
                     if (partId == -1)
                     {
                         Debug.LogError("Couldn't find destroyed part's id!");
+                        ClientManager.RequestResync($"unknown part id to destroy on rocket {rocketId}", rocketId);
                         return false;
                     }
                     
@@ -253,6 +254,7 @@ namespace MultiplayerSFS.Mod.Patches
                         {
                             RocketManager.DestroyRocket(child, LocalManager.CustomDestructionReason);
                         }
+                        ClientManager.RequestResync($"split without authority on rocket {rocketId}", rocketId);
                         return;
                     }
 

@@ -5,6 +5,9 @@
     <TargetFramework>net4.8</TargetFramework>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+    <!-- 可覆盖：dotnet build -p:GameManagedDir="..." -p:UitoolsDir="..." -->
+    <GameManagedDir Condition="'$(GameManagedDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Spaceflight Simulator\Spaceflight Simulator Game\Spaceflight Simulator_Data\Managed</GameManagedDir>
+    <UitoolsDir Condition="'$(UitoolsDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Spaceflight Simulator\Spaceflight Simulator Game\Mods\UITools</UitoolsDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,11 +21,12 @@
     <Compile Include="../Server/IPlugin.cs" />
     <Compile Include="../Server/PluginManager.cs" />
 
-    <Reference Include="C:\Program Files (x86)\Steam\steamapps\common\Spaceflight Simulator\Spaceflight Simulator Game\Spaceflight Simulator_Data\Managed/*">
-      <HintPath>C:\Program Files (x86)\Steam\steamapps\common\Spaceflight Simulator\Spaceflight Simulator Game\Spaceflight Simulator_Data\Managed\*.dll</HintPath>
+    <Reference Include="$(GameManagedDir)\*.dll">
+      <Private>false</Private>
     </Reference>
     <Reference Include="UITools">
-      <HintPath>C:\Users\Administrator\Downloads\SFSs\1.5.10.2_Release\Mods\UITools\UITools.dll</HintPath>
+      <HintPath>$(UitoolsDir)\UITools.dll</HintPath>
+      <Private>false</Private>
     </Reference>
 
     <!-- ? The following DLLs cause warnings on build -->

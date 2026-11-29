@@ -5,6 +5,7 @@ Mod/bin
 Mod/obj
 Server/bin
 Server/obj
+Server/publish
 Release/
 MasterServer/bin
 MasterServer/obj

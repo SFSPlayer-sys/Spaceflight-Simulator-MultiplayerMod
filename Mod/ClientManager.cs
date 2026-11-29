@@ -27,6 +27,14 @@ namespace MultiplayerSFS.Mod
         /// </summary>
         public static int playerId;
         public static bool allowLaunchOnOccupiedPad;
+
+        public const int StateChannel = 1;
+        public static int ResyncCount;
+        static float lastResyncAt = -99f;
+
+        public static double clockOffset;
+        public static bool hasClockOffset;
+        public static double clockTrim = 1.0;
         static readonly List<string> localPlanetsPackHashes = new List<string>();
         class PlanetsPackDownload
         {
@@ -356,6 +364,7 @@ namespace MultiplayerSFS.Mod
             AddToServerHistory(client.ServerConnection.RemoteEndPoint, response.ServerName);
             LocalManager.updateRocketsPeriod = response.UpdateRocketsPeriod;
             LocalManager.Initialize();
+            LocalManager.EnableSending();
 
             ChatWindow.CreateCooldownTimer(response.ChatMessageCooldown);
             allowLaunchOnOccupiedPad = response.AllowLaunchOnOccupiedPad;
@@ -386,13 +395,12 @@ namespace MultiplayerSFS.Mod
 
             // 检查本地是否存在该星系包
             bool solarSystemExists = false;
-            if (!string.IsNullOrEmpty(response.SolarSystemName))
+            if (!string.IsNullOrEmpty(response.SolarSystemName) && !response.SolarSystemName.Contains("/") && !response.SolarSystemName.Contains("\\"))
             {
                 string solarSystemPath = System.IO.Path.Combine(Application.dataPath, "Custom Solar Systems", response.SolarSystemName);
                 solarSystemExists = System.IO.Directory.Exists(solarSystemPath);
                 Debug.Log($"Solar system '{response.SolarSystemName}' exists locally: {solarSystemExists}");
             }
-
             WorldSettings settings = new WorldSettings
             (
                 new SolarSystemReference(response.SolarSystemName),
@@ -558,6 +566,24 @@ namespace MultiplayerSFS.Mod
                 case PacketType.UpdatePart_ResourceModule:
                     OnPacket_UpdatePart_ResourceModule(msg);
                     break;
+                case PacketType.UpdatePartHeat:
+                {
+                    Packet_UpdatePartHeat packet = msg.Read<Packet_UpdatePartHeat>();
+                    Interpolator.AddPacketToQueue(packet, packet.RocketId, packet.WorldTime);
+                    break;
+                }
+                case PacketType.StructureCheck:
+                {
+                    Packet_StructureCheck packet = msg.Read<Packet_StructureCheck>();
+                    Interpolator.AddPacketToQueue(packet, packet.RocketId, 0.0);
+                    break;
+                }
+                case PacketType.WorldManifest:
+                    msg.Read<Packet_WorldManifest>();
+                    break;
+                case PacketType.ResyncRequest:
+                    Debug.LogWarning($"Recieved packet (of type {packetType}) intended for the server.");
+                    break;
                 
                 // * Planets Pack Packets
                 case PacketType.PlanetsPackData:
@@ -615,10 +641,11 @@ namespace MultiplayerSFS.Mod
                 return;
             }
 
-            // 存入 Custom Solar Systems\{PackName}
+            // 存入 Custom Solar Systems\{Hash}（hash 已在上方校验，只作为本地目录名，不信任服务器提供的名字）
             try
             {
-                string dest = System.IO.Path.Combine(Application.dataPath, "Custom Solar Systems", planetsPackDownload.packName);
+                string safeName = planetsPackDownload.expectedHash;
+                string dest = System.IO.Path.Combine(Application.dataPath, "Custom Solar Systems", safeName);
                 PlanetsPackTool.Unpack(data, dest);
                 localPlanetsPackHashes.Add(planetsPackDownload.expectedHash);
                 ModConfig.Data.PlanetsPackHashes[planetsPackDownload.packName] = planetsPackDownload.expectedHash;
@@ -639,7 +666,18 @@ namespace MultiplayerSFS.Mod
             LoadWorldScene();
         }
 
-        public static void SendPacket(Packet packet, NetDeliveryMethod method = NetDeliveryMethod.ReliableOrdered)
+        public static void RequestResync(string reason, int rocketId = -1, bool force = false)
+        {
+            if (!multiplayerEnabled.Value || client == null) return;
+            if (client.ConnectionStatus != NetConnectionStatus.Connected) return;
+            if (!force && Time.realtimeSinceStartup - lastResyncAt < 8f) return;
+            lastResyncAt = Time.realtimeSinceStartup;
+            ResyncCount++;
+            Debug.LogWarning($"[Multiplayer] Requesting resync of {(rocketId >= 0 ? "rocket " + rocketId : "all rockets")}: {reason}");
+            SendPacket(new Packet_ResyncRequest { RocketId = rocketId, Reason = reason ?? "" });
+        }
+
+        public static void SendPacket(Packet packet, NetDeliveryMethod method = NetDeliveryMethod.ReliableOrdered, int channel = 0)
         {
             if (Packet.ShouldDebug(packet.Type))
                 Debug.Log($"Sending packet of type {packet.Type}.");
@@ -647,7 +685,7 @@ namespace MultiplayerSFS.Mod
             NetOutgoingMessage msg = client.CreateMessage();
             msg.Write((byte) packet.Type);
             msg.Write(packet);
-            client.SendMessage(msg, method);
+            client.SendMessage(msg, method, channel);
         }
 
         static void OnPacket_PlayerConnected(NetIncomingMessage msg)
@@ -713,13 +751,25 @@ namespace MultiplayerSFS.Mod
         static void OnPacket_UpdateWorldTime(NetIncomingMessage msg)
         {
             Packet_UpdateWorldTime packet = msg.Read<Packet_UpdateWorldTime>();
-            if (WorldTime.main != null)
+            if (world == null) return;
+
+            double measured = packet.WorldTime - world.WorldTime;
+            if (double.IsNaN(measured) || double.IsInfinity(measured)) return;
+
+            if (!hasClockOffset || Math.Abs(measured - clockOffset) > 5.0)
             {
-                // 直接使用服务器时间（服务器已补偿延迟），不要只增不减——
-                // 否则后加入的客户端时钟永远领先，导致先加入者看后加入者的火箭出现巨大插值延迟。
-                world.WorldTime = packet.WorldTime;
-                WorldTime.main.worldTime = world.WorldTime;
+                clockOffset = measured;
+                hasClockOffset = true;
             }
+            else
+            {
+                clockOffset += (measured - clockOffset) * 0.3;
+            }
+
+            if (Math.Abs(clockOffset) > 30.0)
+                clockTrim = 1.0;
+            else
+                clockTrim = Math.Clamp(1.0 + clockOffset * 0.25, 0.95, 1.05);
         }
         
         static void OnPacket_UpdatePlayerColor(NetIncomingMessage msg)

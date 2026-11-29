@@ -39,6 +39,7 @@ namespace MultiplayerSFS.ServerCommon
         {
             Directory.CreateDirectory(destDirectory);
             string root = Path.GetFullPath(destDirectory);
+            string rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar.ToString()) ? root : root + Path.DirectorySeparatorChar;
             using (MemoryStream ms = new MemoryStream(data))
             using (BinaryReader reader = new BinaryReader(ms))
             {
@@ -48,7 +49,7 @@ namespace MultiplayerSFS.ServerCommon
                     string rel = Encoding.UTF8.GetString(reader.ReadBytes(reader.ReadInt32())).Replace('/', Path.DirectorySeparatorChar);
                     byte[] fileData = reader.ReadBytes(reader.ReadInt32());
                     string full = Path.GetFullPath(Path.Combine(destDirectory, rel));
-                    if (!full.StartsWith(root)) continue;
+                    if (!full.StartsWith(rootWithSeparator)) continue;
                     Directory.CreateDirectory(Path.GetDirectoryName(full));
                     File.WriteAllBytes(full, fileData);
                 }

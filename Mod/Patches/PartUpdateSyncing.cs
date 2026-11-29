@@ -220,7 +220,7 @@ namespace MultiplayerSFS.Mod.Patches
                             PartId = partId,
                             Primed = primed,
                             Throttle = throttle,
-                            FuelPercent = __instance.fuelPercent.Value,
+                            FuelPercent = (float)GameCompat.GetBoosterFuelPercent(__instance),
                         }
                     );
                 }

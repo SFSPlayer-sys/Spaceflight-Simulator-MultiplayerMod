@@ -97,12 +97,12 @@ namespace MultiplayerSFS.Mod
             label_colorPicker = Builder.CreateLabel(container_colorPicker, InnerWidth / 6, 50, text: "▲");
             button_colorPicker = Builder.CreateButton(container_colorPicker, InnerWidth / 3, 50, onClick: OnColorPickerSubmit, text: "Change");
             
-            TMP_FontAsset chineseFont = ChatMessage.GetChineseFont();
-            
             TMP_InputField field = input_colorPicker.field;
             field.onSelect.AddListener(_ => InputSelected = true);
             field.onDeselect.AddListener(_ => InputSelected = false);
-            field.textComponent.font = chineseFont;
+            ChatMessage.ApplyChatFont(field.textComponent);
+            if (field.placeholder is TMP_Text placeholderText)
+                ChatMessage.ApplyChatFont(placeholderText);
             field.textComponent.ForceMeshUpdate();
 
             input_colorPicker.field.onValueChanged.AddListener(OnColorPickerChange);
@@ -133,7 +133,9 @@ namespace MultiplayerSFS.Mod
             input_sendMessage.field.onDeselect.AddListener(_ => InputSelected = false);
             input_sendMessage.field.textComponent.alignment = TextAlignmentOptions.Left;
             input_sendMessage.field.textComponent.fontSize = 20;
-            input_sendMessage.field.textComponent.font = chineseFont;
+            ChatMessage.ApplyChatFont(input_sendMessage.field.textComponent);
+            if (input_sendMessage.field.placeholder is TMP_Text inputPlaceholder)
+                ChatMessage.ApplyChatFont(inputPlaceholder);
             input_sendMessage.field.textComponent.ForceMeshUpdate();
             ChangeCooldownStatus(canSendMessage);
             scrollToBottom = true;
@@ -353,15 +355,58 @@ namespace MultiplayerSFS.Mod
             this.color = color == default ? UnityEngine.Color.white : color;
         }
 
-        // 获取支持中文的字体
+        // 获取基础字体，并把 PC 端已有的中文字库挂到 fallback 链上。
+        // 不直接替换成中文字体，否则会丢失 LiberationSans 的英文布局和 PC 补全字库。
         private static TMP_FontAsset cachedChineseFont;
         public static TMP_FontAsset GetChineseFont()
         {
             if (cachedChineseFont != null)
                 return cachedChineseFont;
-            
-            // 尝试加载支持中文的字体
-            string[] fontPaths = new string[]
+
+            TMP_FontAsset baseFont = TMP_Settings.defaultFontAsset;
+            if (baseFont == null)
+                baseFont = Resources.Load<TMP_FontAsset>("Fonts & Materials/LiberationSans SDF");
+
+            TMP_FontAsset chineseFont = FindChineseFont();
+            if (baseFont != null && chineseFont != null && baseFont != chineseFont)
+            {
+                List<TMP_FontAsset> fallbacks = GetFallbackFonts(baseFont, true);
+                if (fallbacks != null && !fallbacks.Contains(chineseFont))
+                {
+                    fallbacks.Add(chineseFont);
+                    Debug.Log($"Chinese font fallback attached: {chineseFont.name}");
+                }
+            }
+            else if (chineseFont == null)
+            {
+                Debug.LogWarning("No Chinese TMP font asset found; keeping the default font fallback chain.");
+            }
+
+            cachedChineseFont = baseFont;
+            return cachedChineseFont;
+        }
+
+        static TMP_FontAsset FindChineseFont()
+        {
+            // 优先使用 PC 补全字库已经挂到默认字体上的 fallback。
+            if (TMP_Settings.defaultFontAsset != null)
+            {
+                List<TMP_FontAsset> fallbacks = GetFallbackFonts(TMP_Settings.defaultFontAsset, false);
+                if (fallbacks != null)
+                {
+                    foreach (TMP_FontAsset font in fallbacks)
+                        if (font != null && HasChineseGlyph(font)) return font;
+                }
+            }
+
+            // 再扫描资源和已加载字体，兼容不同汉化/字体补全 Mod 的资源名。
+            foreach (TMP_FontAsset font in Resources.LoadAll<TMP_FontAsset>("Fonts & Materials"))
+                if (font != null && HasChineseGlyph(font)) return font;
+
+            foreach (TMP_FontAsset font in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
+                if (font != null && HasChineseGlyph(font)) return font;
+
+            string[] knownPaths =
             {
                 "Fonts & Materials/NotoSansCJK-Regular SDF",
                 "Fonts & Materials/NotoSansSC-Regular SDF",
@@ -370,23 +415,56 @@ namespace MultiplayerSFS.Mod
                 "Fonts & Materials/NotoSansCJKjp-Regular SDF",
                 "Fonts & Materials/NotoSansCJKkr-Regular SDF",
             };
-            
-            foreach (string path in fontPaths)
+            foreach (string path in knownPaths)
             {
                 TMP_FontAsset font = Resources.Load<TMP_FontAsset>(path);
-                if (font != null)
-                {
-                    cachedChineseFont = font;
-                    Debug.Log($"Successfully loaded Chinese font: {path}");
-                    return font;
-                }
+                if (font != null && HasChineseGlyph(font)) return font;
             }
-            
-            // 如果没有找到中文字体，使用默认字体
-            TMP_FontAsset defaultFont = Resources.Load<TMP_FontAsset>("Fonts & Materials/LiberationSans SDF");
-            cachedChineseFont = defaultFont;
-            Debug.LogWarning("Chinese font not found, using default font");
-            return defaultFont;
+            return null;
+        }
+
+        static System.Reflection.FieldInfo fallbackFontField;
+        static bool fallbackFontChecked;
+
+        static List<TMP_FontAsset> GetFallbackFonts(TMP_FontAsset font, bool create)
+        {
+            if (font == null) return null;
+            if (!fallbackFontChecked)
+            {
+                fallbackFontChecked = true;
+                fallbackFontField = typeof(TMP_FontAsset).GetField("fallbackFontAssets",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                if (fallbackFontField == null)
+                    fallbackFontField = typeof(TMP_FontAsset).GetField("m_FallbackFontAssetTable",
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            }
+            if (fallbackFontField == null) return null;
+
+            var list = fallbackFontField.GetValue(font) as List<TMP_FontAsset>;
+            if (list == null && create)
+            {
+                list = new List<TMP_FontAsset>();
+                fallbackFontField.SetValue(font, list);
+            }
+            return list;
+        }
+
+        static bool HasChineseGlyph(TMP_FontAsset font)
+        {
+            if (font == null || font.characterTable == null) return false;
+            foreach (TMP_Character character in font.characterTable)
+            {
+                if (character.unicode == 0x4E00 || character.unicode == 0x4F60)
+                    return true;
+            }
+            return false;
+        }
+
+        public static void ApplyChatFont(TMP_Text text)
+        {
+            if (text == null) return;
+            text.font = GetChineseFont();
+            text.ForceMeshUpdate();
         }
         
         public static TMP_FontAsset GetChineseFontForInput()

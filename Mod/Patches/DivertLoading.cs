@@ -116,23 +116,30 @@ namespace MultiplayerSFS.Mod.Patches
         /// Prevents launching a rocket in multiplayer if the launchpad is currently occupied by another player.
         /// Also allows a launching player to clear the launchpad if it's only occupied by non-player rockets.
         /// </summary>
-        [HarmonyPatch(typeof(BuildManager), "<Launch>g__Launch_2|33_5")]
-        public static class BuildManager_Launch_2
+        [HarmonyPatch(typeof(BuildManager), nameof(BuildManager.Launch))]
+        public static class BuildManager_Launch
         {
-            [HarmonyReversePatch]
-            public static void OrginalMethod(bool forceVertical) => throw new NotImplementedException("Harmony Reverse Patch");
+            static bool bypassLaunchCheck;
 
-            public static bool Prefix(bool forceVertical)
+            public static bool Prefix()
             {
+                if (bypassLaunchCheck) return true;
                 if (ClientManager.multiplayerEnabled && !ClientManager.allowLaunchOnOccupiedPad && BuildManager.main.buildGrid.activeGrid.partsHolder.parts.Count > 0)
                 {
-                    ReplacementMethod(forceVertical);
+                    ReplacementMethod();
                     return false;
                 }
                 return true;
             }
 
-            public static async void ReplacementMethod(bool forceVertical)
+            static void CallOriginalLaunch()
+            {
+                bypassLaunchCheck = true;
+                try { BuildManager.main.Launch(); }
+                finally { bypassLaunchCheck = false; }
+            }
+
+            public static async void ReplacementMethod()
             {
                 HashSet<int> rockets = new HashSet<int>();
                 HashSet<int> players = new HashSet<int>();
@@ -175,14 +182,14 @@ namespace MultiplayerSFS.Mod.Patches
                             }
                         );
                     }
-                    OrginalMethod(forceVertical);
+                    CallOriginalLaunch();
                 }
 
                 while (confirmationOpen)
                 {
                     if (UpdateLaunchpadStatus(ref rockets, ref players, out bool updateText))
                     {
-                        OrginalMethod(forceVertical);
+                        CallOriginalLaunch();
                         return;
                     }
                     else if (confirmationVisible && updateText)

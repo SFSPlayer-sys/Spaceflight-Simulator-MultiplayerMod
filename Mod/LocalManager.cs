@@ -1,8 +1,9 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Timers;
 using System.Collections.Generic;
 using HarmonyLib;
+using Lidgren.Network;
 using UnityEngine;
 using SFS;
 using SFS.UI;
@@ -68,11 +69,15 @@ namespace MultiplayerSFS.Mod
         /// The rate (in milliseconds) at which `UpdateRocket` packets will be sent to the server.
         /// </summary>
         public static double updateRocketsPeriod = 5;
-        static Timer updateTimer;
+        // 发包节奏由每帧累积算出来，比 System.Timers 稳（后者在 Windows 上只有 15ms 分辨率）
+        static double sendAccumulator;
+        static bool sendEnabled;
         /// <summary>
         /// `prevResourcePercents` is used to determine when `UpdatePart_ResourceModule` packets should be sent.
         /// </summary>
         static readonly Dictionary<ResourceModule, double> prevResourcePercents = new Dictionary<ResourceModule, double>();
+        // 每个火箭上一次发出去的状态包，用来给下一次当冗余样本
+        static readonly Dictionary<int, Packet_UpdateRocketPrimary> lastSentPrimary = new Dictionary<int, Packet_UpdateRocketPrimary>();
 
         static Rocket RocketPrefab => AccessTools.StaticFieldRefAccess<Rocket>(typeof(RocketManager), "prefab");
 
@@ -81,64 +86,59 @@ namespace MultiplayerSFS.Mod
 
         public static void Initialize()
         {
-            if (updateTimer == null)
+            if (players == null)
             {
                 players = new Dictionary<int, LocalPlayer>();
                 syncedRockets = new Dictionary<int, LocalRocket>();
                 unsyncedRockets = new Dictionary<int, LocalRocket>();
                 updateAuthority = new HashSet<int>();
                 unsyncedToControl = -1;
-
-                updateTimer = new Timer()
-                {
-                    Interval = updateRocketsPeriod,
-                    AutoReset = true,
-                    Enabled = true,
-                };
-                updateTimer.Elapsed += (source, e) => 
-                {
-                    // 将任务添加到主线程执行队列
-                    lock (mainThreadActionsLock)
-                    {
-                        mainThreadActions.Enqueue(new System.Action(() => SendUpdatePackets()));
-                    }
-                };
-                SceneHelper.OnHomeSceneLoaded += DisableUpdateTimer;
+                Interpolator.ResetClock();
             }
+
+            // 每次加入都要重新打开发包，不然回主菜单再进服就再也不发了
+            EnableSending();
+        }
+
+        /// <summary>允许发送状态包，并重新挂上"回主菜单就停发"的钩子</summary>
+        public static void EnableSending()
+        {
+            sendAccumulator = 0.0;
+            sendEnabled = true;
+            SceneHelper.OnHomeSceneLoaded -= DisableUpdateTimer;
+            SceneHelper.OnHomeSceneLoaded += DisableUpdateTimer;
         }
 
         // 在主线程执行队列中的任务
         public static void Update()
         {
+            // 推进远端火箭的显示时钟
+            Interpolator.TickClock();
             // 本地连续推进世界时间，避免星球只在服务器同步时跳变
             if (WorldTime.main != null)
             {
+                // 时间同步只调速度、绝不逐帧加误差（加了会指数跑飞）
                 double increment = WorldTime.main.realtimePhysics.Value
                     ? Time.deltaTime
                     : WorldTime.main.timewarpSpeed * Time.deltaTime;
-                ClientManager.world.WorldTime += increment;
+                ClientManager.world.WorldTime += increment * ClientManager.clockTrim;
             }
-            while (true)
+            // 按累积时间发状态包，卡顿时最多补发一次，不会连发一串
+            if (!sendEnabled) return;
+            if (ClientManager.client == null || ClientManager.client.ConnectionStatus != NetConnectionStatus.Connected) return;
+            double period = Math.Max(1.0, updateRocketsPeriod);
+            sendAccumulator += Time.unscaledDeltaTime * 1000.0;
+            if (sendAccumulator >= period)
             {
-                System.Action action = null;
-                lock (mainThreadActionsLock)
-                {
-                    if (mainThreadActions.Count > 0)
-                    {
-                        action = (System.Action)mainThreadActions.Dequeue();
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-                action?.Invoke();
+                // 减去一个周期，但欠账最多留两个周期，防止卡顿后连发一串
+                sendAccumulator = Math.Min(sendAccumulator - period, period * 2.0);
+                SendUpdatePackets();
             }
         }
 
         public static void DisableUpdateTimer()
         {
-            updateTimer?.Close();
+            sendEnabled = false;
             SceneHelper.OnHomeSceneLoaded -= DisableUpdateTimer;
         }
 
@@ -151,12 +151,29 @@ namespace MultiplayerSFS.Mod
                     prevResourcePercents.Remove(module);
                 }
             }
-            foreach (int id in updateAuthority.ToList())
+            // 服务器给的授权 + 自己正在控制的火箭，两个来源都算数
+            HashSet<int> sendIds = new HashSet<int>(updateAuthority);
+            LocalPlayer me = Player;
+            if (me != null && me.controlledRocket.Value >= 0)
+                sendIds.Add(me.controlledRocket.Value);
+
+            foreach (int id in sendIds)
             {
                 if (syncedRockets.TryGetValue(id, out LocalRocket localRocket) && localRocket.rocket is Rocket rocket && rocket.rb2d != null)
                 {
                     Packet_UpdateRocketPrimary primary = rocket.ToUpdatePacketPrimary(id);
                     Packet_UpdateRocketSecondary secondary = rocket.ToUpdatePacketSecondary(id);
+
+                    // 上一帧的样本顺带塞进去，接收端丢包也不缺一段
+                    if (lastSentPrimary.TryGetValue(id, out Packet_UpdateRocketPrimary last) && last != null)
+                    {
+                        primary.HasPrevious = true;
+                        primary.PreviousWorldTime = last.WorldTime;
+                        primary.PreviousLocation = last.Location;
+                        primary.PreviousRotation = last.Rotation;
+                        primary.PreviousAngularVelocity = last.AngularVelocity;
+                    }
+                    lastSentPrimary[id] = primary;
                     if (ClientManager.world.rockets.TryGetValue(id, out RocketState state))
                     {
                         state.UpdateRocketPrimary(primary);
@@ -166,8 +183,16 @@ namespace MultiplayerSFS.Mod
                     {
                         Debug.LogError("Missing rocket state while trying to send update packets!");
                     }
-                    ClientManager.SendPacket(primary);
-                    ClientManager.SendPacket(secondary);
+                    // 状态流用不可靠排序：丢的包直接作废，后面的包马上补上
+                    const NetDeliveryMethod StateMethod = NetDeliveryMethod.UnreliableSequenced;
+                    ClientManager.SendPacket(primary, StateMethod, ClientManager.StateChannel);
+                    ClientManager.SendPacket(secondary, StateMethod, ClientManager.StateChannel);
+
+                    // * 结构指纹：约 2Hz，接收端发现对不上就自己拉全量
+                    SendStructureCheck(id, localRocket);
+
+                    // * 热同步：约 10Hz，只推温度变化明显的零件
+                    SendHeatUpdates(id, localRocket, rocket);
 
                     // * `ResourceModule` updates
                     if (rocket.physics.PhysicsMode)
@@ -176,7 +201,8 @@ namespace MultiplayerSFS.Mod
                         {
                             if (prevResourcePercents.TryGetValue(module, out double prevPercent))
                             {
-                                if (prevPercent != module.resourcePercent.Value)
+                                // 变化太小就不发，燃料在烧的时候本来每帧都在变
+                                if (Math.Abs(prevPercent - module.resourcePercent.Value) > 0.002)
                                 {
                                     ClientManager.SendPacket
                                     (
@@ -199,10 +225,76 @@ namespace MultiplayerSFS.Mod
                 }
                 else
                 {
-                    syncedRockets.Remove(id);
+                    // 本地对象没了只是丢授权，别顺手把它从同步表里删掉
                     updateAuthority.Remove(id);
+                    lastSentPrimary.Remove(id);
                 }
             }
+        }
+
+        static int heatTick;
+        static int structureTick;
+
+        static void SendStructureCheck(int rocketId, LocalRocket localRocket)
+        {
+            if (structureTick++ % 25 != 0) return;   // 50Hz / 25 ≈ 2Hz
+            ClientManager.SendPacket
+            (
+                new Packet_StructureCheck()
+                {
+                    RocketId = rocketId,
+                    Hash = localRocket.StructureHash(),
+                },
+                NetDeliveryMethod.UnreliableSequenced,
+                ClientManager.StateChannel
+            );
+        }
+
+        static void SendHeatUpdates(int rocketId, LocalRocket localRocket, Rocket rocket)
+        {
+            // 只有在大气里（物理模式）才需要，其它时候温度是静止的
+            if (!rocket.physics.PhysicsMode) return;
+            if (heatTick++ % 5 != 0) return;
+
+            List<int> ids = null;
+            List<float> temps = null;
+
+            foreach (KeyValuePair<int, Part> kvp in localRocket.parts)
+            {
+                Part part = kvp.Value;
+                if (part == null) continue;
+
+                HeatModule[] modules = part.GetModules<HeatModule>();
+                if (modules.Length == 0) continue;
+
+                float temperature = modules[0].Temperature;
+                if (float.IsNaN(temperature)) continue;
+
+                if (localRocket.heatSent.TryGetValue(kvp.Key, out float prev) && Math.Abs(temperature - prev) <= 2f)
+                    continue;
+
+                localRocket.heatSent[kvp.Key] = temperature;
+                if (ids == null) { ids = new List<int>(); temps = new List<float>(); }
+                ids.Add(kvp.Key);
+                temps.Add(temperature);
+
+                if (ids.Count >= 64) break;   // 一个包别太大
+            }
+
+            if (ids == null || ids.Count == 0) return;
+
+            ClientManager.SendPacket
+            (
+                new Packet_UpdatePartHeat()
+                {
+                    WorldTime = ClientManager.world.WorldTime,
+                    RocketId = rocketId,
+                    PartIds = ids,
+                    Temperatures = temps,
+                },
+                NetDeliveryMethod.UnreliableSequenced,
+                ClientManager.StateChannel
+            );
         }
 
         static Dictionary<Rocket, int> rocketToSyncedID = new Dictionary<Rocket, int>();
@@ -353,6 +445,42 @@ namespace MultiplayerSFS.Mod
             }
             syncedRockets.Remove(id);
             updateAuthority.Remove(id);
+            ForgetSpawned(id);
+        }
+
+        // 世界加载完之后才敢比对服务器清单
+        public static bool worldReady;
+        // 每条火箭本地生成的时间，清单比对时给新火箭留点宽限
+        static readonly Dictionary<int, float> spawnedAt = new Dictionary<int, float>();
+
+        public static void MarkSpawned(int id)
+        {
+            spawnedAt[id] = Time.realtimeSinceStartup;
+        }
+
+        public static bool IsJustSpawned(int id, float grace = 4f)
+        {
+            return spawnedAt.TryGetValue(id, out float t) && Time.realtimeSinceStartup - t < grace;
+        }
+
+        public static void ForgetSpawned(int id)
+        {
+            spawnedAt.Remove(id);
+        }
+
+        /// <summary>离开世界场景时把本地火箭实体全部清掉，防止漏到蓝图页</summary>
+        public static void DestroyAllLocalRockets()
+        {
+            foreach (KeyValuePair<int, LocalRocket> kvp in syncedRockets)
+                if (kvp.Value != null && kvp.Value.rocket != null) Object.Destroy(kvp.Value.rocket.gameObject);
+
+            foreach (KeyValuePair<int, LocalRocket> kvp in unsyncedRockets)
+                if (kvp.Value != null && kvp.Value.rocket != null) Object.Destroy(kvp.Value.rocket.gameObject);
+
+            syncedRockets.Clear();
+            unsyncedRockets.Clear();
+            updateAuthority.Clear();
+            worldReady = false;
         }
 
         public static void OnLoadWorld()
@@ -363,7 +491,9 @@ namespace MultiplayerSFS.Mod
                 DestroyLocalRocket(kvp.Key);
                 LocalRocket rocket = SpawnLocalRocket(kvp.Value);
                 syncedRockets.Add(kvp.Key, rocket);
+                MarkSpawned(kvp.Key);
             }
+            worldReady = true;
         }
 
         public static Location ToVanillaLocation(this NetLocation loc)
@@ -383,8 +513,14 @@ namespace MultiplayerSFS.Mod
             );
         }
 
+        /// <summary>只有世界里才该有火箭实体，蓝图/机库场景生成会出现游离的地图图标</summary>
+        public static bool InWorldScene => WorldTime.main != null;
+
         public static void OnPacket_CreateRocket(Packet_CreateRocket packet)
         {
+            // 不在世界里就只留状态（已经存进 world.rockets），进世界时统一生成
+            if (!InWorldScene) return;
+
             // 检查是否是已存在的火箭
             if (syncedRockets.TryGetValue(packet.GlobalId, out LocalRocket existingRocket))
             {
@@ -398,10 +534,7 @@ namespace MultiplayerSFS.Mod
                 // 设置新创建标志
                 if (synced.interpolator != null)
                 {
-                    synced.interpolator.updateBuffer.Clear();
-                    synced.interpolator.packetBuffer.Clear();
-                    synced.interpolator.currentUpdate = synced.rocket.ToUpdatePacketPrimary(packet.GlobalId);
-                    synced.interpolator.isNewlyCreated = true;
+                    synced.interpolator.Reset(packet.GlobalId, synced.rocket.ToUpdatePacketPrimary(packet.GlobalId));
                 }
                 
                 if (Player != null && Player.controlledRocket == packet.GlobalId)
@@ -416,6 +549,7 @@ namespace MultiplayerSFS.Mod
             {
                 unsyncedRockets.Remove(packet.LocalId);
                 syncedRockets.Add(packet.GlobalId, unsynced);
+                MarkSpawned(packet.GlobalId);
 
                 if (packet.LocalId == unsyncedToControl)
                 {
@@ -431,17 +565,15 @@ namespace MultiplayerSFS.Mod
             {
                 LocalRocket synced = SpawnLocalRocket(packet.Rocket);
                 syncedRockets.Add(packet.GlobalId, synced);
-                
+                MarkSpawned(packet.GlobalId);
+
                 // 新创建的火箭立即清除插值缓冲区并设置精确位置
                 if (synced.interpolator != null)
                 {
-                    synced.interpolator.updateBuffer.Clear();
-                    synced.interpolator.packetBuffer.Clear();
-                    synced.interpolator.currentUpdate = synced.rocket.ToUpdatePacketPrimary(packet.GlobalId);
-                    synced.interpolator.isNewlyCreated = true;
                     synced.rocket.physics.SetLocationAndState(packet.Rocket.location.ToVanillaLocation(), true);
                     synced.rocket.rb2d.transform.eulerAngles = new Vector3(0f, 0f, packet.Rocket.rotation);
                     synced.rocket.rb2d.angularVelocity = packet.Rocket.angularVelocity;
+                    synced.interpolator.Reset(packet.GlobalId, synced.rocket.ToUpdatePacketPrimary(packet.GlobalId));
                 }
                 
                 if (Player != null && Player.controlledRocket == packet.GlobalId)
@@ -458,6 +590,8 @@ namespace MultiplayerSFS.Mod
         public Rocket rocket;
         public Dictionary<int, Part> parts;
         public Interpolator interpolator;
+        // partId -> 上次发出去的温度，用来只推变化的部分
+        public readonly Dictionary<int, float> heatSent = new Dictionary<int, float>();
         Dictionary<Part, int> partIDs = new Dictionary<Part, int>();
 
         public LocalRocket(Rocket rocket)
@@ -476,6 +610,21 @@ namespace MultiplayerSFS.Mod
             this.rocket = rocket;
             this.parts = parts;
             interpolator = rocket.gameObject.AddComponent<Interpolator>();
+        }
+
+        /// <summary>零件集合 + 分级数量的指纹，和服务器/房主对不上就重同步</summary>
+        public uint StructureHash()
+        {
+            List<int> ids = new List<int>(parts.Count);
+            foreach (KeyValuePair<int, Part> kvp in parts)
+                if (kvp.Value != null) ids.Add(kvp.Key);
+            ids.Sort();
+
+            uint hash = 2166136261u;
+            foreach (int id in ids) hash = (hash ^ (uint) id) * 16777619u;
+            int stages = rocket != null && rocket.staging != null ? rocket.staging.stages.Count : 0;
+            hash = (hash ^ (uint) stages) * 16777619u;
+            return hash;
         }
 
         public RocketState ToState()
